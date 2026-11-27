@@ -117,10 +117,14 @@ kbr_find_fdb(struct kbr_proto *p UNUSED, struct channel *c, const net_addr *n, c
 
 /* Export BIRD route through filters */
 static struct rte *
-kbr_export_fdb(struct kbr_proto *p UNUSED, struct channel *c, rte *rt0, rte **rt_free)
+kbr_export_fdb(struct kbr_proto *p, struct channel *c, rte *rt0, rte **rt_free)
 {
   rte *rt = rt0;
   *rt_free = NULL;
+
+  /* Our own routes are learned from the kernel, not installed there */
+  if (rt->src->proto == &p->p)
+    return NULL;
 
   /* Route should be already exported */
   if (!bmap_test(&c->export_map, rt->id))
@@ -388,13 +392,26 @@ kbr_rt_notify(struct proto *P, struct channel *c, net *net, rte *new, rte *old)
     return;
 
   rte *r = (new ?: old);
-  rte *new_gw = (new && ipa_nonzero(new->attrs->nh.gw)) ? new : NULL;
-  rte *old_gw = (old && ipa_nonzero(old->attrs->nh.gw)) ? old : NULL;
+
+  /*
+   * Our own routes (entries the kernel learned on a bridge port) are seen here
+   * so that a change of the best route between them and an exported route is
+   * noticed: a MAC moving to a local port must delete the tunnel entry of the
+   * remote route, and a MAC moving away must install the entries of the new
+   * best route. They never get kernel entries themselves.
+   */
+  bool own = (r->src->proto == &p->p);
+
+  if (own && mac_zero(net_mac_addr(n)))
+    return;
+
+  rte *new_gw = (new && !own && ipa_nonzero(new->attrs->nh.gw)) ? new : NULL;
+  rte *old_gw = (old && !own && ipa_nonzero(old->attrs->nh.gw)) ? old : NULL;
 
   /* For managed interfaces we ignore FDB entries when VLAN not active */
   /* For now, we assume EVPN FDB entry <-> direct to managed iface */
 #ifdef CONFIG_EVPN
-  if (p->vlan_filtering && (r->attrs->source == RTS_EVPN))
+  if (!own && p->vlan_filtering && (r->attrs->source == RTS_EVPN))
   {
     struct iface *i = r->attrs->nh.iface;
     struct kbr_vlan *v = kbr_find_vlan(p, i->index, net_vlan_id(n));
@@ -439,8 +456,15 @@ kbr_rt_notify(struct proto *P, struct channel *c, net *net, rte *new, rte *old)
   if (new_best == old_best)
     return;
 
+  /* An own best route means no kernel entries from BIRD */
+  if (old_best && (old_best->src->proto == &p->p))
+    old_best = NULL;
+
   if (new_best)
     new_best = kbr_export_fdb(p, c, new_best, &rt_free);
+
+  if (!new_best && !old_best)
+    return;
 
   new_gw = (new_best && ipa_nonzero(new_best->attrs->nh.gw)) ? new_best : NULL;
   old_gw = (old_best && ipa_nonzero(old_best->attrs->nh.gw)) ? old_best : NULL;
@@ -469,6 +493,10 @@ kbr_flush_fdb(struct kbr_proto *p, const net_addr *n, rte *r)
    * Stripped down version of kbr_rt_notify() with new == NULL. We cannot use
    * the full one, because it contains hacks about finding the best route.
    */
+
+  /* Our own routes have no kernel entries from BIRD */
+  if (r->src->proto == &p->p)
+    return;
 
 #ifdef CONFIG_EVPN
   if (p->vlan_filtering && (r->attrs->source == RTS_EVPN))
@@ -528,9 +556,12 @@ kbr_preexport(struct channel *C, rte *e)
 {
   struct kbr_proto *p = (void *) C->proto;
 
-  /* Reject our own routes */
-  if (e->src->proto == &p->p)
-    return -1;
+  /*
+   * Our own routes are accepted, so that kbr_rt_notify() sees best route
+   * changes they cause; kbr_export_fdb() keeps them out of the kernel.
+   */
+  (void) p;
+  (void) e;
 
   return 0;
 }
