@@ -2352,6 +2352,7 @@ nl_parse_fdb(struct nl_parse_state *s, struct nlmsghdr *h)
   };
 
   bool tunnel = false;
+  u32 src_vni = 0;
 
   /* FDB entries from port devices */
   if (nd->ndm_flags & NTF_SELF)
@@ -2372,7 +2373,8 @@ nl_parse_fdb(struct nl_parse_state *s, struct nlmsghdr *h)
 
     if (a[NDA_SRC_VNI])
     {
-      struct kbr_vlan *vlan = kbr_find_vlan_by_vni(p, oif->index, rta_get_u32(a[NDA_SRC_VNI]));
+      src_vni = rta_get_u32(a[NDA_SRC_VNI]);
+      struct kbr_vlan *vlan = kbr_find_vlan_by_vni(p, oif->index, src_vni);
       if (!vlan)
       {
 	log(L_TRACE "%s: FDB %N unkown vni %u", p->p.name, &n, rta_get_u32(a[NDA_SRC_VNI]));
@@ -2400,6 +2402,14 @@ nl_parse_fdb(struct nl_parse_state *s, struct nlmsghdr *h)
     src = KBR_SRC_DYNAMIC;
 
   ea_set_attr_u32(&ra.eattrs, s->pool, EA_KBR_SOURCE, 0, EAF_TYPE_INT, src);
+
+  /*
+   * Keep the source VNI like EVPN routes do: on a VNI-filtering VXLAN device a
+   * tunnel entry is only found with it, so deleting a stale entry from a scan
+   * would silently do nothing without it.
+   */
+  if (src_vni)
+    ea_set_attr_u32(&ra.eattrs, s->pool, EA_MPLS_LABEL, 0, EAF_TYPE_INT, src_vni);
 
   rte *e = new ? rte_get_temp(&ra, p->p.main_source) : NULL;
 
