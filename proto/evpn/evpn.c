@@ -1190,6 +1190,15 @@ evpn_reconfigure(struct proto *P, struct proto_config *CF)
 
     if (p->eth_channel->channel_state == CS_UP)
       channel_request_feeding(p->eth_channel);
+
+    /* IMET routes don't come from the eth channel, announce them again */
+    if (p->p.proto_state == PS_UP)
+    {
+      evpn_announce_imet(p, EVPN_ROOT_VLAN(p), 1);
+
+      WALK_LIST_(struct evpn_vlan, v, p->vlans)
+        evpn_announce_imet(p, v, 1);
+    }
   }
 
   if (!evpn_reconfigure_vlans(p, cf))
